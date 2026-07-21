@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  tunnel-client-systemd generate NAME --config PATH [OPTIONS]
+  sudo tunnel-client-systemd install NAME --config PATH [OPTIONS]
+  sudo tunnel-client-systemd uninstall NAME
+
+Options:
+  --api-key-file PATH  File containing the control-plane API key
+  --user USER          Service user (default: tunnel-client)
+  --group GROUP        Service group (default: same as --user)
+  --executable PATH    tunnel-client executable (default: packaged sibling)
+  --create-user        Create the service user/group when installing
+  --no-start           Install and enable without starting immediately
+  -h, --help           Show this help
+EOF
+}
+
+die() {
+  printf 'tunnel-client-systemd: %s\n' "$*" >&2
+  exit 2
+}
+
+safe_value() {
+  local label=$1 value=$2
+  [[ -n "$value" ]] || die "$label must not be empty"
+  case "$value" in
+    *[[:space:]]*|*\"*|*\\*) die "$label must not contain whitespace, quotes, or backslashes" ;;
+  esac
+}
+
+absolute_path() {
+  local label=$1 value=$2
+  safe_value "$label" "$value"
+  [[ "$value" == /* ]] || die "$label must be an absolute path"
+}
+
+render_unit() {
+  cat <<EOF
+[Unit]
+Description=OpenAI tunnel-client instance ${instance}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=${service_user}
+Group=${service_group}
+EOF
+
+  if [[ -n "$api_key_file" ]]; then
+    printf 'LoadCredential=control-plane-api-key:%s\n' "$api_key_file"
+    printf 'Environment="CONTROL_PLANE_API_KEY=file:%%d/control-plane-api-key"\n'
+  fi
+
+  cat <<EOF
+ExecStart=${executable} run --config ${config_file}
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+[[ $# -gt 0 ]] || {
+  usage >&2
+  exit 2
+}
+
+action=$1
+shift
+case "$action" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  generate|install|uninstall) ;;
+  *) die "unknown action: $action" ;;
+esac
+
+[[ $# -gt 0 ]] || die "instance name is required"
+instance=$1
+shift
+[[ "$instance" =~ ^[A-Za-z0-9_-]+$ ]] || die "instance name may contain only letters, numbers, underscores, and hyphens"
+
+unit_name="tunnel-client-${instance}.service"
+if [[ "$action" == uninstall ]]; then
+  [[ $# -eq 0 ]] || die "uninstall does not accept additional arguments"
+  [[ ${EUID} -eq 0 ]] || die "uninstall must be run as root"
+  systemctl disable --now "$unit_name" 2>/dev/null || true
+  unit_path="/etc/systemd/system/${unit_name}"
+  if [[ -e "$unit_path" ]]; then
+    rm -f -- "$unit_path"
+    systemctl daemon-reload
+  fi
+  printf 'Removed %s\n' "$unit_path"
+  exit 0
+fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+executable="${script_dir}/tunnel-client"
+config_file=
+api_key_file=
+service_user=tunnel-client
+service_group=
+create_user=false
+start_now=true
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config|--api-key-file|--user|--group|--executable)
+      option=$1
+      [[ $# -ge 2 ]] || die "$option requires a value"
+      value=$2
+      shift 2
+      case "$option" in
+        --config) config_file=$value ;;
+        --api-key-file) api_key_file=$value ;;
+        --user) service_user=$value ;;
+        --group) service_group=$value ;;
+        --executable) executable=$value ;;
+      esac
+      ;;
+    --create-user)
+      create_user=true
+      shift
+      ;;
+    --no-start)
+      start_now=false
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+[[ -n "$config_file" ]] || die "--config is required"
+[[ -n "$service_group" ]] || service_group=$service_user
+absolute_path "--config" "$config_file"
+absolute_path "--executable" "$executable"
+[[ -z "$api_key_file" ]] || absolute_path "--api-key-file" "$api_key_file"
+safe_value "--user" "$service_user"
+safe_value "--group" "$service_group"
+
+if [[ "$action" == generate ]]; then
+  render_unit
+  exit 0
+fi
+
+[[ ${EUID} -eq 0 ]] || die "install must be run as root"
+command -v systemctl >/dev/null || die "systemctl was not found"
+
+if [[ "$create_user" == true ]]; then
+  if ! getent group "$service_group" >/dev/null; then
+    groupadd --system "$service_group"
+  fi
+  if ! getent passwd "$service_user" >/dev/null; then
+    useradd --system --gid "$service_group" --home-dir /nonexistent --shell /usr/sbin/nologin "$service_user"
+  fi
+fi
+
+getent passwd "$service_user" >/dev/null || die "user '$service_user' does not exist (use --create-user or --user)"
+getent group "$service_group" >/dev/null || die "group '$service_group' does not exist (use --create-user or --group)"
+
+unit_path="/etc/systemd/system/${unit_name}"
+temporary=$(mktemp "${unit_path}.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+render_unit >"$temporary"
+install -m 0644 "$temporary" "$unit_path"
+systemctl daemon-reload
+
+if [[ "$start_now" == true ]]; then
+  systemctl enable --now "$unit_name"
+else
+  systemctl enable "$unit_name"
+fi
+
+printf 'Installed %s\n' "$unit_path"

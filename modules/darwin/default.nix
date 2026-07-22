@@ -65,7 +65,8 @@ let
     yaml.generate "tunnel-client-${name}.yaml" (
       lib.recursiveUpdate instance.settings (
         lib.optionalAttrs (instance.apiKeyFile != null) {
-          control_plane.api_key = "env:CONTROL_PLANE_API_KEY";
+          control_plane.api_key =
+            "file:${builtins.unsafeDiscardStringContext (toString instance.apiKeyFile)}";
         }
       )
     );
@@ -76,7 +77,7 @@ let
         (lib.getExe instance.package)
         "run"
         "--config"
-        (configFor name instance)
+        (toString (configFor name instance))
       ];
       RunAtLoad = true;
       KeepAlive = {
@@ -84,11 +85,7 @@ let
       };
       ProcessType = "Background";
       ThrottleInterval = 2;
-      EnvironmentVariables =
-        instance.environment
-        // lib.optionalAttrs (instance.apiKeyFile != null) {
-          CONTROL_PLANE_API_KEY = "file:${toString instance.apiKeyFile}";
-        };
+      EnvironmentVariables = instance.environment;
       StandardOutPath = "/var/log/tunnel-client-${name}.log";
       StandardErrorPath = "/var/log/tunnel-client-${name}.error.log";
     }

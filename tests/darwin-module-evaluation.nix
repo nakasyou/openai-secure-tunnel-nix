@@ -26,12 +26,14 @@ let
     ];
   };
   service = evaluated.config.launchd.daemons.tunnel-client-test.serviceConfig;
+  generatedConfig = builtins.elemAt service.ProgramArguments 3;
 in
 assert service.UserName == "test-user";
 assert service.GroupName == "staff";
-assert service.EnvironmentVariables.CONTROL_PLANE_API_KEY == "file:/run/keys/tunnel-client";
+assert !(service.EnvironmentVariables ? CONTROL_PLANE_API_KEY);
 assert service.RunAtLoad;
 assert service.KeepAlive.SuccessfulExit == false;
 pkgs.runCommand "tunnel-client-darwin-module-evaluation" { } ''
+  grep -F 'api_key: file:/run/keys/tunnel-client' ${generatedConfig}
   touch "$out"
 ''
